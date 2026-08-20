@@ -11,6 +11,7 @@ firmware/**/sdkconfig.old
 
 # ESP-IDF outputs and fetched components
 firmware/**/build/
+firmware/**/build*/
 firmware/**/managed_components/
 firmware/**/dependencies.lock
 

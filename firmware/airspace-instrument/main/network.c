@@ -3,9 +3,16 @@
 
 #include "network.h"
 
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "esp_event.h"
 #include "esp_heap_caps.h"
@@ -17,10 +24,13 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
 #include "app_config.h"
+#include "data.h"
+#include "mobile_location.h"
 
 static const char *TAG = "airspace_net";
 static app_network_status_t status = {
@@ -32,6 +42,209 @@ static int retry_count;
 static bool sntp_started;
 static bool wifi_started;
 static volatile bool wifi_suspended;
+static int mobile_gps_socket = -1;
+
+static app_network_status_t read_status(void);
+
+static int nmea_hex_value(char character)
+{
+    if (character >= '0' && character <= '9') {
+        return character - '0';
+    }
+    character = (char)toupper((unsigned char)character);
+    return character >= 'A' && character <= 'F'
+        ? character - 'A' + 10
+        : -1;
+}
+
+static bool nmea_checksum_valid(const char *sentence)
+{
+    if (sentence == NULL || sentence[0] != '$') {
+        return false;
+    }
+    const char *asterisk = strchr(sentence, '*');
+    if (asterisk == NULL || asterisk[1] == '\0' || asterisk[2] == '\0') {
+        return false;
+    }
+    unsigned checksum = 0;
+    for (const char *cursor = sentence + 1; cursor < asterisk; cursor++) {
+        checksum ^= (unsigned char)*cursor;
+    }
+    const int high = nmea_hex_value(asterisk[1]);
+    const int low = nmea_hex_value(asterisk[2]);
+    return high >= 0 && low >= 0 && checksum == (unsigned)((high << 4) | low);
+}
+
+static bool nmea_coordinate(const char *text,
+                            const char *hemisphere,
+                            double limit,
+                            double *coordinate)
+{
+    if (text == NULL || hemisphere == NULL || coordinate == NULL ||
+        text[0] == '\0' || hemisphere[0] == '\0') {
+        return false;
+    }
+    char *end = NULL;
+    const double raw = strtod(text, &end);
+    if (end == text || *end != '\0' || !isfinite(raw) || raw < 0.0) {
+        return false;
+    }
+    const double degrees = floor(raw / 100.0);
+    const double minutes = raw - degrees * 100.0;
+    double value = degrees + minutes / 60.0;
+    const char direction = (char)toupper((unsigned char)hemisphere[0]);
+    if (direction == 'S' || direction == 'W') {
+        value = -value;
+    } else if (direction != 'N' && direction != 'E') {
+        return false;
+    }
+    if (!isfinite(value) || fabs(value) > limit || minutes >= 60.0) {
+        return false;
+    }
+    *coordinate = value;
+    return true;
+}
+
+static bool parse_mobile_nmea(char *sentence,
+                              double *latitude,
+                              double *longitude,
+                              float *accuracy_m)
+{
+    if (!nmea_checksum_valid(sentence)) {
+        return false;
+    }
+    char *asterisk = strchr(sentence, '*');
+    if (asterisk != NULL) {
+        *asterisk = '\0';
+    }
+
+    char *fields[20] = {0};
+    int field_count = 0;
+    fields[field_count++] = sentence;
+    for (char *cursor = sentence; *cursor != '\0' && field_count < 20; cursor++) {
+        if (*cursor == ',') {
+            *cursor = '\0';
+            fields[field_count++] = cursor + 1;
+        }
+    }
+    const size_t type_length = strlen(fields[0]);
+    const char *type = type_length >= 3 ? fields[0] + type_length - 3 : "";
+    if (strcmp(type, "RMC") == 0) {
+        if (field_count < 7 || strcasecmp(fields[2], "A") != 0) {
+            return false;
+        }
+        if (!nmea_coordinate(fields[3], fields[4], 90.0, latitude) ||
+            !nmea_coordinate(fields[5], fields[6], 180.0, longitude)) {
+            return false;
+        }
+        *accuracy_m = 0.0f;
+        return true;
+    }
+    if (strcmp(type, "GGA") == 0) {
+        if (field_count < 9 || atoi(fields[6]) <= 0) {
+            return false;
+        }
+        if (!nmea_coordinate(fields[2], fields[3], 90.0, latitude) ||
+            !nmea_coordinate(fields[4], fields[5], 180.0, longitude)) {
+            return false;
+        }
+        const float hdop = strtof(fields[8], NULL);
+        *accuracy_m = isfinite(hdop) && hdop > 0.0f ? hdop * 5.0f : 0.0f;
+        return true;
+    }
+    return false;
+}
+
+static void close_mobile_gps_socket(void)
+{
+    if (mobile_gps_socket >= 0) {
+        close(mobile_gps_socket);
+        mobile_gps_socket = -1;
+    }
+}
+
+static void poll_mobile_gps(void)
+{
+    app_config_t config;
+    app_config_get(&config);
+    const app_network_status_t network = read_status();
+    if (config.active_wifi_profile != APP_WIFI_PROFILE_HOTSPOT ||
+        !network.wifi_connected || wifi_suspended) {
+        close_mobile_gps_socket();
+        return;
+    }
+
+    if (mobile_gps_socket < 0) {
+        mobile_gps_socket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (mobile_gps_socket < 0) {
+            return;
+        }
+        const int flags = fcntl(mobile_gps_socket, F_GETFL, 0);
+        if (flags >= 0) {
+            (void)fcntl(mobile_gps_socket, F_SETFL, flags | O_NONBLOCK);
+        }
+        const int enabled = 1;
+        (void)setsockopt(mobile_gps_socket,
+                         SOL_SOCKET,
+                         SO_REUSEADDR,
+                         &enabled,
+                         sizeof(enabled));
+        struct sockaddr_in address = {
+            .sin_family = AF_INET,
+            .sin_port = htons(APP_MOBILE_GPS_UDP_PORT),
+            .sin_addr.s_addr = htonl(INADDR_ANY),
+        };
+        if (bind(mobile_gps_socket,
+                 (struct sockaddr *)&address,
+                 sizeof(address)) != 0) {
+            close_mobile_gps_socket();
+            return;
+        }
+        ESP_LOGI(TAG,
+                 "Mobile GPS listening for NMEA/UDP on port %d",
+                 APP_MOBILE_GPS_UDP_PORT);
+    }
+
+    for (int packet = 0; packet < 8; packet++) {
+        char payload[768];
+        const int received = recv(mobile_gps_socket,
+                                  payload,
+                                  sizeof(payload) - 1,
+                                  0);
+        if (received <= 0) {
+            if (received < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                close_mobile_gps_socket();
+            }
+            break;
+        }
+        payload[received] = '\0';
+        char *save_pointer = NULL;
+        for (char *sentence = strtok_r(payload, "\r\n", &save_pointer);
+             sentence != NULL;
+             sentence = strtok_r(NULL, "\r\n", &save_pointer)) {
+            double latitude = 0.0;
+            double longitude = 0.0;
+            float accuracy_m = 0.0f;
+            if (!parse_mobile_nmea(sentence,
+                                   &latitude,
+                                   &longitude,
+                                   &accuracy_m)) {
+                continue;
+            }
+            const bool refresh = app_mobile_location_update(
+                latitude,
+                longitude,
+                accuracy_m);
+            if (refresh) {
+                ESP_LOGI(TAG,
+                         "Mobile GPS fix received (%.5f, %.5f)",
+                         latitude,
+                         longitude);
+                app_data_request_refresh();
+            }
+        }
+    }
+}
 
 static void copy_string(char *dst, size_t dst_size, const char *src)
 {
@@ -157,6 +370,9 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
     (void)arg;
 
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *event =
+            (const wifi_event_sta_disconnected_t *)event_data;
+        const unsigned disconnect_reason = event != NULL ? event->reason : 0U;
         app_network_status_t s = read_status();
         s.wifi_connected = false;
         copy_string(s.ip, sizeof(s.ip), "0.0.0.0");
@@ -171,10 +387,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
         if (retry_count < 5 && s.wifi_configured) {
             retry_count++;
-            ESP_LOGW(TAG, "Wi-Fi disconnected; retry %d", retry_count);
+            ESP_LOGW(TAG,
+                     "Wi-Fi disconnected (reason %u); retry %d",
+                     disconnect_reason,
+                     retry_count);
             esp_wifi_connect();
         } else {
-            ESP_LOGW(TAG, "Wi-Fi connection failed");
+            ESP_LOGW(TAG,
+                     "Wi-Fi connection failed (reason %u)",
+                     disconnect_reason);
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *event = (const ip_event_got_ip_t *)event_data;
@@ -227,6 +448,8 @@ static void connect_if_configured(void)
     copy_string((char *)wifi_config.sta.password, sizeof(wifi_config.sta.password), wifi->password);
     wifi_config.sta.threshold.authmode = strlen(wifi->password) > 0 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN;
     wifi_config.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+    wifi_config.sta.pmf_cfg.capable = true;
+    wifi_config.sta.pmf_cfg.required = false;
 
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
     retry_count = 0;
@@ -273,6 +496,7 @@ static void network_task(void *arg)
     connect_if_configured();
 
     while (true) {
+        poll_mobile_gps();
         update_local_time();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
@@ -328,6 +552,19 @@ void app_network_get_status(app_network_status_t *out)
         return;
     }
     *out = read_status();
+    app_config_t config;
+    app_config_get(&config);
+    if (app_mobile_location_apply(&config)) {
+        copy_string(out->location_label,
+                    sizeof(out->location_label),
+                    config.location_label);
+        copy_string(out->latitude,
+                    sizeof(out->latitude),
+                    config.location_lat);
+        copy_string(out->longitude,
+                    sizeof(out->longitude),
+                    config.location_lon);
+    }
 }
 
 bool app_network_suspend(void)

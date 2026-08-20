@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>AirESP32ace Setup</title>
+  <style>
+    :root{color-scheme:dark;--bg:#050706;--card:#101411;--line:#263029;--text:#f1f6f2;--muted:#9ba79e;--green:#30d158;--amber:#ffcb66;--red:#ff6961}
+    *{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top,#132018 0,#050706 35rem);color:var(--text);font:16px/1.4 system-ui,-apple-system,Segoe UI,sans-serif}
+    main{width:min(100%,680px);margin:auto;padding:calc(22px + env(safe-area-inset-top)) 16px calc(32px + env(safe-area-inset-bottom))}
+    h1{font-size:28px;margin:0 0 4px}h2{font-size:18px;margin:0 0 14px}.sub,.hint{color:var(--muted)}.sub{margin:0 0 20px}.hint{font-size:13px;margin:8px 0 0}
+    .card{background:rgba(16,20,17,.96);border:1px solid var(--line);border-radius:20px;padding:18px;margin:0 0 14px;box-shadow:0 16px 40px #0007}
+    .row{display:flex;align-items:center;justify-content:space-between;gap:12px}.stack{display:grid;gap:12px}.status{display:inline-flex;align-items:center;gap:8px;font-weight:650}.dot{width:10px;height:10px;border-radius:50%;background:var(--amber);box-shadow:0 0 14px currentColor}.good .dot{background:var(--green)}.bad .dot{background:var(--red)}
+    .seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border:1px solid var(--line);border-radius:15px;background:#070a08}
+    .seg label{position:relative;text-align:center;padding:12px 8px;border-radius:11px;color:var(--muted);font-weight:700}.seg input{position:absolute;opacity:0}.seg label:has(input:checked){background:#1c2b20;color:#bff8ca}
+    label.field{display:grid;gap:6px;color:#c8d0ca;font-size:14px}input[type=text],input[type=password]{width:100%;border:1px solid #344038;border-radius:12px;background:#080b09;color:var(--text);padding:13px 14px;font:inherit;outline:none}input:focus{border-color:var(--green);box-shadow:0 0 0 3px #30d15822}
+    .saved{color:var(--green);font-size:12px;font-weight:700}.coords{font:14px ui-monospace,SFMono-Regular,Consolas,monospace;color:#d6ddd8;overflow-wrap:anywhere}
+    button{border:0;border-radius:13px;padding:13px 16px;font:700 15px system-ui;color:#061008;background:var(--green);cursor:pointer}button.secondary{color:var(--text);background:#222a24;border:1px solid #38433b}button:disabled{opacity:.55;cursor:wait}.actions{display:grid;grid-template-columns:1fr auto;gap:10px;margin-top:16px}
+    #message{min-height:22px;margin:12px 2px 0;color:var(--muted)}#message.ok{color:#7dea92}#message.err{color:#ff8b85}.steps{margin:8px 0 0;padding-left:22px;color:#c8d0ca}.steps li{margin:7px 0}.port{color:#fff;font-weight:700}.hidden{display:none}
+  </style>
+</head>
+<body><main>
+  <h1>AirESP32ace</h1>
+  <p class="sub">Connections &amp; Location</p>
+
+  <section class="card">
+    <div class="row"><h2>Device status</h2><button class="secondary" id="refresh" type="button">Refresh</button></div>
+    <div id="wifiStatus" class="status"><span class="dot"></span><span>Checking connection…</span></div>
+    <p id="deviceIp" class="hint"></p>
+    <div id="gpsStatus" class="status" style="margin-top:12px"><span class="dot"></span><span>Checking phone GPS…</span></div>
+    <p id="coordinates" class="coords"></p>
+  </section>
+
+  <form id="form">
+    <section class="card">
+      <h2>Connection to use</h2>
+      <div class="seg">
+        <label><input type="radio" name="profile" value="home">Home Wi-Fi</label>
+        <label><input type="radio" name="profile" value="hotspot">Mobile hotspot</label>
+      </div>
+      <p class="hint">Saving a different active connection may briefly disconnect this page.</p>
+    </section>
+
+    <section class="card stack">
+      <h2>Home Wi-Fi</h2>
+      <label class="field">Network name (SSID)<input id="homeSsid" type="text" autocomplete="off" maxlength="32"></label>
+      <label class="field">Password <span id="homeSaved" class="saved hidden">A password is saved</span><input id="homePassword" type="password" autocomplete="new-password" maxlength="64" placeholder="Leave blank to keep saved password"></label>
+    </section>
+
+    <section class="card stack">
+      <h2>Mobile hotspot</h2>
+      <label class="field">Hotspot name (SSID)<input id="hotspotSsid" type="text" autocomplete="off" maxlength="32"></label>
+      <label class="field">Password <span id="hotspotSaved" class="saved hidden">A password is saved</span><input id="hotspotPassword" type="password" autocomplete="new-password" maxlength="64" placeholder="Leave blank to keep saved password"></label>
+      <p class="hint">The device listens for phone GPS as NMEA over UDP on port <span class="port">10110</span>.</p>
+    </section>
+
+    <section class="card">
+      <h2>Phone GPS</h2>
+      <ol class="steps">
+        <li>Turn on your phone’s mobile hotspot.</li>
+        <li>Connect the device using the Mobile hotspot profile above.</li>
+        <li>In your GPS-sharing app, choose NMEA UDP broadcast and port <span class="port">10110</span>.</li>
+      </ol>
+      <p class="hint">A live phone fix is temporary. Your saved Home location is not overwritten.</p>
+    </section>
+
+    <section class="card">
+      <div class="actions"><button id="save" type="submit">Save connections</button><button class="secondary" id="reload" type="button">Undo</button></div>
+      <p id="message" role="status"></p>
+    </section>
+  </form>
+</main>
+<script>
+const $=id=>document.getElementById(id);let loaded=null;
+function mark(id,kind,text){const el=$(id);el.className='status '+kind;el.querySelector('span:last-child').textContent=text}
+async function json(url,opt){const r=await fetch(url,{cache:'no-store',...opt});if(!r.ok)throw new Error((await r.text())||('Request failed: '+r.status));return r.json()}
+async function load(){
+  $('message').textContent='';
+  try{
+    const [cfg,s]=await Promise.all([json('/api/config'),json('/api/status')]);loaded=cfg;
+    const d=cfg.device||{},p=d.wifiProfiles||{},home=p.home||{},hot=p.hotspot||{};
+    const selected=document.querySelector('input[name=profile][value="'+(d.activeWifiProfile||'home')+'"]');if(selected)selected.checked=true;
+    $('homeSsid').value=home.ssid||'';$('hotspotSsid').value=hot.ssid||'';$('homePassword').value='';$('hotspotPassword').value='';
+    $('homeSaved').classList.toggle('hidden',!home.hasPassword);$('hotspotSaved').classList.toggle('hidden',!hot.hasPassword);
+    const connected=s.wifiState==='connected';mark('wifiStatus',connected?'good':'bad',connected?('Connected to '+(s.ssid||'Wi-Fi')):('Wi-Fi: '+(s.wifiState||'unknown')));$('deviceIp').textContent=connected&&s.ip?'Device address: '+s.ip:'';
+    if(s.mobileGpsActive){mark('gpsStatus','good','Phone GPS live · '+s.mobileGpsAgeSeconds+'s old');$('coordinates').textContent=Number(s.mobileGpsLat).toFixed(6)+', '+Number(s.mobileGpsLon).toFixed(6)+(s.mobileGpsAccuracyM>0?' · ±'+Math.round(s.mobileGpsAccuracyM)+' m':'')}
+    else if(s.mobileGpsAvailable){mark('gpsStatus','','Phone GPS received; select Mobile hotspot to use it');$('coordinates').textContent=Number(s.mobileGpsLat).toFixed(6)+', '+Number(s.mobileGpsLon).toFixed(6)}
+    else{mark('gpsStatus','','Phone GPS waiting');$('coordinates').textContent=(s.lat&&s.lon)?('Current location: '+s.lat+', '+s.lon):''}
+  }catch(e){mark('wifiStatus','bad','Could not read device status');$('message').className='err';$('message').textContent=e.message}
+}
+$('form').addEventListener('submit',async e=>{
+  e.preventDefault();const save=$('save');save.disabled=true;$('message').className='';$('message').textContent='Saving…';
+  const profile=document.querySelector('input[name=profile]:checked')?.value||'home';
+  const home={ssid:$('homeSsid').value.trim()},hotspot={ssid:$('hotspotSsid').value.trim()};
+  if($('homePassword').value)home.password=$('homePassword').value;if($('hotspotPassword').value)hotspot.password=$('hotspotPassword').value;
+  try{await json('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseDeviceRevision:loaded?.device?.revision,device:{activeWifiProfile:profile,wifiProfiles:{home,hotspot}}})});$('message').className='ok';$('message').textContent='Saved. The device may reconnect to the selected network.';setTimeout(load,2500)}
+  catch(e){$('message').className='err';$('message').textContent='Could not save: '+e.message}finally{save.disabled=false}
+});
+$('refresh').onclick=load;$('reload').onclick=load;load();setInterval(async()=>{try{const s=await json('/api/status');const connected=s.wifiState==='connected';mark('wifiStatus',connected?'good':'bad',connected?('Connected to '+(s.ssid||'Wi-Fi')):('Wi-Fi: '+(s.wifiState||'unknown')));if(s.mobileGpsActive){mark('gpsStatus','good','Phone GPS live · '+s.mobileGpsAgeSeconds+'s old');$('coordinates').textContent=Number(s.mobileGpsLat).toFixed(6)+', '+Number(s.mobileGpsLon).toFixed(6)+(s.mobileGpsAccuracyM>0?' · ±'+Math.round(s.mobileGpsAccuracyM)+' m':'')}}catch(e){}},5000);
+</script></body></html>

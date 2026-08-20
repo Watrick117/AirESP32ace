@@ -21,12 +21,15 @@ idf_component_register(
         "menu_icons.c"
         "muller_clock_22.c"
         "muller_clock_34.c"
+        "mobile_location.c"
         "network.c"
         "remote.c"
         "route_direction.c"
     INCLUDE_DIRS "."
     EMBED_FILES
         "assets/startup.png"
+    EMBED_TXTFILES
+        "assets/setup.html"
     REQUIRES
         esp_event
         esp_driver_gpio

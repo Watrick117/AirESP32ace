@@ -34,6 +34,7 @@
 #include "app_config.h"
 #include "cargo_logos.h"
 #include "locations.h"
+#include "mobile_location.h"
 #include "network.h"
 #include "route_direction.h"
 #include "sdkconfig.h"
@@ -150,6 +151,7 @@ static void weather_config(app_config_t *cfg)
     if (key[0] != '\0') {
         (void)app_location_apply_preset(cfg, key);
     }
+    (void)app_mobile_location_apply(cfg);
 }
 
 typedef struct {
@@ -2933,6 +2935,11 @@ static bool fetch_iss_track(app_data_status_t *next)
 
 static bool fetch_metar(app_data_status_t *next, const app_config_t *cfg)
 {
+    if (cfg == NULL || cfg->metar_station[0] == '\0') {
+        next->metar_valid = false;
+        next->metar_station[0] = '\0';
+        return false;
+    }
     char url[160];
     snprintf(url, sizeof(url), "https://aviationweather.gov/api/data/metar?ids=%s&format=json",
              cfg->metar_station);
@@ -3419,6 +3426,7 @@ static void refresh_requested_weather_radar(void)
     if (location_key[0] != '\0') {
         (void)app_location_apply_preset(&cfg, location_key);
     }
+    (void)app_mobile_location_apply(&cfg);
     app_data_status_t next = read_status();
     if (!fetch_rainviewer(&next) || next.radar_path[0] == '\0') {
         next.weather_radar_overlay_valid = false;
@@ -4089,6 +4097,7 @@ static void fetch_updates(bool include_slow_sources, bool include_aircraft)
 {
     app_config_t cfg;
     app_config_get(&cfg);
+    (void)app_mobile_location_apply(&cfg);
     app_config_t weather_cfg;
     weather_config(&weather_cfg);
 

@@ -6,6 +6,27 @@
 
 ESP32-S3 firmware and a native macOS companion for a 466 × 466 circular AMOLED display.
 
+## About this fork
+
+This repository preserves the history of the original
+[AirESP32ace project](https://github.com/vmalis/AirESP32ace), designed and
+directed by Vadim Malis. Additional work in this fork was coordinated and
+tested by Patrick on the Waveshare ESP32-S3-Touch-AMOLED-1.75C.
+
+The current fork adds:
+
+- ESP32-S3 builds verified with ESP-IDF 5.5.4 on Windows.
+- A smaller Waveshare display transfer buffer and queue to preserve DMA-capable
+  memory while Wi-Fi is active.
+- Separate Home and Mobile/Hotspot Wi-Fi profiles with on-device selection.
+- An on-device setup page and QR code for devices connected to the local
+  network.
+- Manual latitude/longitude entry on the device.
+- Optional live phone-location updates using NMEA data over the local network.
+
+The original MIT license and copyright notice are retained. These changes are
+an independent derivative and are not endorsed by the original author.
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-34d058.svg)](LICENSE)
 [![ESP-IDF](https://img.shields.io/badge/ESP--IDF-5.5%2B-34d058.svg)](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/get-started/)
 [![macOS](https://img.shields.io/badge/macOS-15%2B-34d058.svg)](companion/AirspaceCompanion)

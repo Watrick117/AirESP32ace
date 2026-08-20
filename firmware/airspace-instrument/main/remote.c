@@ -33,13 +33,17 @@
 #include "freertos/task.h"
 #include "locations.h"
 #include "mbedtls/base64.h"
+#include "mobile_location.h"
 #include "network.h"
 #include "power_status.h"
 #include "wear_levelling.h"
 
+extern const uint8_t setup_html_start[] asm("_binary_setup_html_start");
+extern const uint8_t setup_html_end[] asm("_binary_setup_html_end");
+
 static const char *TAG = "airspace_remote";
 #define APP_REMOTE_STORE_FULL_MAP 1
-#define APP_REMOTE_STATUS_JSON_MAX 2800
+#define APP_REMOTE_STATUS_JSON_MAX 3072
 #define MAP_STORE_BUFFER_COUNT 1
 #define MAP_STORAGE_BASE_PATH "/spiffs"
 #define SHARED_CONFIG_PATH MAP_STORAGE_BASE_PATH "/config.jsn"
@@ -145,6 +149,9 @@ typedef enum {
     USB_FILE_ROUTE_FRAME,
     USB_FILE_FLAG_ORIGIN,
     USB_FILE_FLAG_DESTINATION,
+    USB_FILE_RADAR_10,
+    USB_FILE_RADAR_20,
+    USB_FILE_RADAR_50,
 } usb_file_kind_t;
 
 typedef struct {
@@ -352,6 +359,10 @@ static void location_key_for_storage(const char *input, char *out, size_t out_si
 
 static void selected_location_key(char *out, size_t out_size)
 {
+    if (app_mobile_location_is_active()) {
+        location_key_for_storage("MOBILE", out, out_size);
+        return;
+    }
     app_config_t cfg;
     app_config_get(&cfg);
     const app_location_preset_t *preset = app_location_preset_for_config(&cfg);
@@ -1376,6 +1387,37 @@ static cJSON *read_persisted_companion_config(void)
     return copy;
 }
 
+static void sanitize_companion_secrets(cJSON *companion)
+{
+    if (!cJSON_IsObject(companion)) {
+        return;
+    }
+
+    /* The browser/USB configuration response is intentionally safe to view.
+     * Credentials remain in NVS but are never copied back to a client. */
+    cJSON_DeleteItemFromObjectCaseSensitive(companion, "credentials");
+    cJSON_DeleteItemFromObjectCaseSensitive(companion, "openSky");
+    cJSON_DeleteItemFromObjectCaseSensitive(companion, "airLabs");
+    cJSON_DeleteItemFromObjectCaseSensitive(companion, "flightAware");
+
+    cJSON *wifi_profiles = cJSON_GetObjectItemCaseSensitive(
+        companion,
+        "wifiProfiles");
+    if (cJSON_IsObject(wifi_profiles)) {
+        const char *const profile_names[] = {"home", "hotspot"};
+        for (size_t index = 0;
+             index < sizeof(profile_names) / sizeof(profile_names[0]);
+             index++) {
+            cJSON *profile = cJSON_GetObjectItemCaseSensitive(
+                wifi_profiles,
+                profile_names[index]);
+            if (cJSON_IsObject(profile)) {
+                cJSON_DeleteItemFromObjectCaseSensitive(profile, "password");
+            }
+        }
+    }
+}
+
 static const char *dock_item_name(uint8_t item)
 {
     static const char *const names[APP_DOCK_ITEM_COUNT] = {
@@ -1650,6 +1692,7 @@ static cJSON *build_shared_config_json(
     if (companion == NULL) {
         companion = cJSON_CreateObject();
     }
+    sanitize_companion_secrets(companion);
     if (!cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(companion, "clockCities"))) {
         add_location_key_array(companion, "clockCities", cfg.clock_city_keys);
     }
@@ -2598,6 +2641,16 @@ static bool usb_file_matches(const char *path,
         tracked_asset_manifest.hashes[slot][index] == expected_hash;
 }
 
+static int usb_file_radar_range_index(usb_file_kind_t kind)
+{
+    switch (kind) {
+        case USB_FILE_RADAR_10: return 0;
+        case USB_FILE_RADAR_20: return 1;
+        case USB_FILE_RADAR_50: return 2;
+        default: return -1;
+    }
+}
+
 static bool usb_file_name_slot(const char *name,
                                const char *base,
                                uint8_t *slot)
@@ -2651,6 +2704,26 @@ static bool usb_file_target(const char *name,
         *kind = USB_FILE_FLAG_DESTINATION;
         *expected_size = APP_REMOTE_ROUTE_FLAG_BYTES;
         route_flag_path_for_slot_endpoint(*slot, 1, path, path_size);
+        return true;
+    }
+    int radar_range_index = -1;
+    if (strcmp(name, "radar_10") == 0) {
+        *kind = USB_FILE_RADAR_10;
+        radar_range_index = 0;
+    } else if (strcmp(name, "radar_20") == 0) {
+        *kind = USB_FILE_RADAR_20;
+        radar_range_index = 1;
+    } else if (strcmp(name, "radar_50") == 0) {
+        *kind = USB_FILE_RADAR_50;
+        radar_range_index = 2;
+    }
+    if (radar_range_index >= 0) {
+        char location_key[MAP_LOCATION_KEY_MAX];
+        selected_location_key(location_key, sizeof(location_key));
+        *slot = 0;
+        *expected_size = APP_REMOTE_MAP_BYTES;
+        radar_map_path_for_key(
+            location_key, radar_range_index, path, path_size);
         return true;
     }
     return false;
@@ -2969,7 +3042,10 @@ static void usb_file_finish(void)
         unlink(backup_path);
     }
     usb_file_transfer.temporary_path[0] = '\0';
-    if (!tracked_asset_manifest_record(
+    const int radar_range_index =
+        usb_file_radar_range_index(usb_file_transfer.kind);
+    if (radar_range_index < 0 &&
+        !tracked_asset_manifest_record(
             usb_file_transfer.kind,
             usb_file_transfer.slot,
             usb_file_transfer.expected_hash)) {
@@ -2990,7 +3066,17 @@ static void usb_file_finish(void)
         app_remote_status_t next = read_status();
         const bool asset_is_active =
             usb_file_transfer.slot == next.tracked_flight_slot;
-        if (asset_is_active &&
+        if (radar_range_index >= 0) {
+            char location_key[MAP_LOCATION_KEY_MAX];
+            selected_location_key(location_key, sizeof(location_key));
+            next.radar_map_valid_mask =
+                radar_map_mask_for_location_key(location_key);
+            next.radar_map_valid = next.radar_map_valid_mask != 0;
+            next.radar_map_bytes =
+                next.radar_map_valid ? APP_REMOTE_MAP_BYTES : 0;
+            next.radar_map_revision++;
+            next.radar_map_pushes++;
+        } else if (asset_is_active &&
             (usb_file_transfer.kind == USB_FILE_ROUTE_GLOBE ||
              usb_file_transfer.kind == USB_FILE_ROUTE_FRAME)) {
             next.route_map_valid_mask = route_map_valid_mask();
@@ -3448,6 +3534,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     app_data_get_status(&data);
     app_power_battery_status_t battery;
     app_power_get_battery_status(&battery);
+    app_mobile_location_status_t mobile_gps;
+    app_mobile_location_get_status(&mobile_gps);
 
     int route_progress_milli = (int)(remote.route_progress * 1000.0f + 0.5f);
     if (route_progress_milli < 0) {
@@ -3508,6 +3596,8 @@ static esp_err_t status_get_handler(httpd_req_t *req)
              "\"psramFreeKB\":%u,\"psramLargestKB\":%u,"
              "\"routePointCount\":%u,"
              "\"wifiState\":\"%s\",\"ssid\":\"%s\",\"locationKey\":\"%s\",\"location\":\"%s\",\"lat\":\"%s\",\"lon\":\"%s\","
+             "\"mobileGpsAvailable\":%s,\"mobileGpsActive\":%s,\"mobileGpsAgeSeconds\":%lu,"
+             "\"mobileGpsAccuracyM\":%.1f,\"mobileGpsLat\":%.6f,\"mobileGpsLon\":%.6f,"
              "\"dataState\":\"%s\",\"fetchedUnix\":%d,\"weatherValid\":%s,\"metarValid\":%s,"
              "\"radarValid\":%s,\"aircraftValid\":%s,\"aircraftCount\":%d,"
              "\"aircraftAuthUsed\":%s,\"aircraftHttpStatus\":%d,"
@@ -3558,6 +3648,12 @@ static esp_err_t status_get_handler(httpd_req_t *req)
              net.location_label,
              net.latitude,
              net.longitude,
+             mobile_gps.available ? "true" : "false",
+             mobile_gps.active ? "true" : "false",
+             (unsigned long)mobile_gps.age_seconds,
+             (double)mobile_gps.accuracy_m,
+             mobile_gps.latitude,
+             mobile_gps.longitude,
              app_data_state_text(data.state),
              data.fetched_unix,
              data.weather_valid ? "true" : "false",
@@ -3588,6 +3684,17 @@ static esp_err_t status_get_handler(httpd_req_t *req)
     esp_err_t err = send_json(req, body);
     heap_caps_free(body);
     return err;
+}
+
+static esp_err_t setup_get_handler(httpd_req_t *req)
+{
+    size_t length = (size_t)(setup_html_end - setup_html_start);
+    if (length > 0 && setup_html_start[length - 1] == '\0') {
+        length--;
+    }
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, (const char *)setup_html_start, length);
 }
 
 static esp_err_t aircraft_get_handler(httpd_req_t *req)
@@ -4707,6 +4814,11 @@ static esp_err_t space_asset_post_handler(httpd_req_t *req)
 
 static void register_handlers(httpd_handle_t handle)
 {
+    const httpd_uri_t setup_uri = {
+        .uri = "/setup",
+        .method = HTTP_GET,
+        .handler = setup_get_handler,
+    };
     const httpd_uri_t status_uri = {
         .uri = "/api/status",
         .method = HTTP_GET,
@@ -4767,6 +4879,7 @@ static void register_handlers(httpd_handle_t handle)
         .method = HTTP_POST,
         .handler = data_refresh_post_handler,
     };
+    httpd_register_uri_handler(handle, &setup_uri);
     httpd_register_uri_handler(handle, &status_uri);
     httpd_register_uri_handler(handle, &aircraft_uri);
     httpd_register_uri_handler(handle, &weather_uri);
@@ -4815,32 +4928,61 @@ static void mount_map_storage(void)
     app_remote_refresh_config_file();
 }
 
+static bool start_http_server(void)
+{
+    if (server != NULL) {
+        return true;
+    }
+
+    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+    config.server_port = 80;
+    config.ctrl_port = 32768;
+    config.stack_size = 12288;
+    /* The status/config handlers use only external-memory-safe code. Keeping
+     * their relatively large stack in PSRAM protects the small internal/DMA
+     * pool needed by Wi-Fi and the display. */
+    config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    config.max_open_sockets = 2;
+    config.backlog_conn = 1;
+    config.max_uri_handlers = 13;
+    config.recv_wait_timeout = 15;
+    config.send_wait_timeout = 15;
+    config.lru_purge_enable = true;
+    if (httpd_start(&server, &config) != ESP_OK) {
+        server = NULL;
+        ESP_LOGW(TAG, "Could not start HTTP setup service");
+        return false;
+    }
+    register_handlers(server);
+    ESP_LOGI(TAG, "HTTP setup service listening");
+    return true;
+}
+
 static void remote_task(void *arg)
 {
     (void)arg;
 
+    /* Start listening before map indexing and background data fetches claim
+     * their working memory. Binding to INADDR_ANY is safe before DHCP and the
+     * listener remains valid when Wi-Fi receives an address. */
+    (void)start_http_server();
     mount_map_storage();
 
+    bool setup_url_logged = false;
     while (true) {
         app_network_status_t net;
         app_network_get_status(&net);
-        if (server == NULL && net.wifi_connected) {
-            httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-            config.server_port = 80;
-            config.ctrl_port = 32768;
-            config.stack_size = 12288;
-            config.max_open_sockets = 2;
-            config.backlog_conn = 2;
-            config.max_uri_handlers = 11;
-            config.recv_wait_timeout = 15;
-            config.send_wait_timeout = 15;
-            config.lru_purge_enable = true;
-            if (httpd_start(&server, &config) == ESP_OK) {
-                register_handlers(server);
-                ESP_LOGI(TAG, "HTTP push receiver listening at http://%s/api/status", net.ip);
-            } else {
-                ESP_LOGW(TAG, "Could not start HTTP push receiver");
-            }
+        if (server == NULL) {
+            setup_url_logged = false;
+            (void)start_http_server();
+        }
+        if (server != NULL && net.wifi_connected &&
+            net.ip[0] != '\0' && strcmp(net.ip, "0.0.0.0") != 0 &&
+            !setup_url_logged) {
+            ESP_LOGI(TAG, "Setup page ready at http://%s/setup", net.ip);
+            setup_url_logged = true;
+        } else if (!net.wifi_connected) {
+            setup_url_logged = false;
         }
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
