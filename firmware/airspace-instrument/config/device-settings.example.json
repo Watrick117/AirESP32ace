@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "device": {
+    "activeWifiProfile": "home",
+    "wifiProfiles": {
+      "home": {
+        "ssid": "<HOME_WIFI_SSID>"
+      },
+      "hotspot": {
+        "ssid": "<PHONE_HOTSPOT_SSID>"
+      }
+    },
+    "location": {
+      "key": "MANUAL",
+      "label": "<LOCATION_NAME>",
+      "lat": "<LATITUDE>",
+      "lon": "<LONGITUDE>",
+      "timezone": "<POSIX_TIMEZONE>",
+      "metar": "<METAR_STATION>",
+      "radarHalfDegrees": "1.55"
+    },
+    "radarRadiusMiles": 50
+  }
+}

@@ -59,4 +59,13 @@ menu "AirESP32ace"
         help
             Public weather services ask clients to identify themselves.
 
+    config AIRSPACE_PHONE_LOCATION_WEB_URL
+        string "Phone location request HTTPS page"
+        default ""
+        help
+            Secure page opened by the on-device phone-location QR code. The
+            page requests browser location permission and returns the position
+            directly to this device over the local network. Leave empty unless
+            such a page has been deployed over HTTPS.
+
 endmenu

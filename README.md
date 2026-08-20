@@ -24,6 +24,10 @@ The current fork adds:
 - Manual latitude/longitude entry on the device.
 - Optional live phone-location updates using NMEA data over the local network.
 
+The experimental phone-location QR workflow is disabled by default. It can be
+enabled at build time by configuring a separately hosted HTTPS location page;
+no personal web address or location is bundled in this repository.
+
 The original MIT license and copyright notice are retained. These changes are
 an independent derivative and are not endorsed by the original author.
 

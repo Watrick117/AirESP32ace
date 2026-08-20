@@ -54,6 +54,14 @@
       <p class="hint">The device listens for phone GPS as NMEA over UDP on port <span class="port">10110</span>.</p>
     </section>
 
+    <section class="card stack">
+      <h2>Saved location</h2>
+      <label class="field">Location name<input id="locationLabel" type="text" autocomplete="off" maxlength="47" placeholder="Home location"></label>
+      <label class="field">Latitude<input id="locationLat" type="text" inputmode="decimal" autocomplete="off" maxlength="19" placeholder="40.000000"></label>
+      <label class="field">Longitude<input id="locationLon" type="text" inputmode="decimal" autocomplete="off" maxlength="19" placeholder="-75.000000"></label>
+      <p class="hint">This saved position centers aircraft, weather, and radar information. Phone GPS can temporarily override it while traveling.</p>
+    </section>
+
     <section class="card">
       <h2>Phone GPS</h2>
       <ol class="steps">
@@ -65,7 +73,7 @@
     </section>
 
     <section class="card">
-      <div class="actions"><button id="save" type="submit">Save connections</button><button class="secondary" id="reload" type="button">Undo</button></div>
+      <div class="actions"><button id="save" type="submit">Save settings</button><button class="secondary" id="reload" type="button">Undo</button></div>
       <p id="message" role="status"></p>
     </section>
   </form>
@@ -78,9 +86,10 @@ async function load(){
   $('message').textContent='';
   try{
     const [cfg,s]=await Promise.all([json('/api/config'),json('/api/status')]);loaded=cfg;
-    const d=cfg.device||{},p=d.wifiProfiles||{},home=p.home||{},hot=p.hotspot||{};
+    const d=cfg.device||{},p=d.wifiProfiles||{},home=p.home||{},hot=p.hotspot||{},loc=d.location||{};
     const selected=document.querySelector('input[name=profile][value="'+(d.activeWifiProfile||'home')+'"]');if(selected)selected.checked=true;
     $('homeSsid').value=home.ssid||'';$('hotspotSsid').value=hot.ssid||'';$('homePassword').value='';$('hotspotPassword').value='';
+    $('locationLabel').value=loc.label||'';$('locationLat').value=loc.lat||'';$('locationLon').value=loc.lon||'';
     $('homeSaved').classList.toggle('hidden',!home.hasPassword);$('hotspotSaved').classList.toggle('hidden',!hot.hasPassword);
     const connected=s.wifiState==='connected';mark('wifiStatus',connected?'good':'bad',connected?('Connected to '+(s.ssid||'Wi-Fi')):('Wi-Fi: '+(s.wifiState||'unknown')));$('deviceIp').textContent=connected&&s.ip?'Device address: '+s.ip:'';
     if(s.mobileGpsActive){mark('gpsStatus','good','Phone GPS live · '+s.mobileGpsAgeSeconds+'s old');$('coordinates').textContent=Number(s.mobileGpsLat).toFixed(6)+', '+Number(s.mobileGpsLon).toFixed(6)+(s.mobileGpsAccuracyM>0?' · ±'+Math.round(s.mobileGpsAccuracyM)+' m':'')}
@@ -93,7 +102,11 @@ $('form').addEventListener('submit',async e=>{
   const profile=document.querySelector('input[name=profile]:checked')?.value||'home';
   const home={ssid:$('homeSsid').value.trim()},hotspot={ssid:$('hotspotSsid').value.trim()};
   if($('homePassword').value)home.password=$('homePassword').value;if($('hotspotPassword').value)hotspot.password=$('hotspotPassword').value;
-  try{await json('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseDeviceRevision:loaded?.device?.revision,device:{activeWifiProfile:profile,wifiProfiles:{home,hotspot}}})});$('message').className='ok';$('message').textContent='Saved. The device may reconnect to the selected network.';setTimeout(load,2500)}
+  const lat=$('locationLat').value.trim(),lon=$('locationLon').value.trim();
+  if(!Number.isFinite(Number(lat))||Number(lat)<-90||Number(lat)>90||!Number.isFinite(Number(lon))||Number(lon)<-180||Number(lon)>180){$('message').className='err';$('message').textContent='Enter a valid latitude and longitude.';save.disabled=false;return}
+  const priorLocation=loaded?.device?.location||{};
+  const location={key:'MANUAL',label:$('locationLabel').value.trim()||'Saved location',lat,lon,timezone:priorLocation.timezone||'UTC0',metar:priorLocation.metar||'',radarHalfDegrees:priorLocation.radarHalfDegrees||'1.55'};
+  try{await json('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({baseDeviceRevision:loaded?.device?.revision,device:{activeWifiProfile:profile,wifiProfiles:{home,hotspot},location}})});$('message').className='ok';$('message').textContent='Saved. Aircraft, weather, and maps are refreshing.';setTimeout(load,2500)}
   catch(e){$('message').className='err';$('message').textContent='Could not save: '+e.message}finally{save.disabled=false}
 });
 $('refresh').onclick=load;$('reload').onclick=load;load();setInterval(async()=>{try{const s=await json('/api/status');const connected=s.wifiState==='connected';mark('wifiStatus',connected?'good':'bad',connected?('Connected to '+(s.ssid||'Wi-Fi')):('Wi-Fi: '+(s.wifiState||'unknown')));if(s.mobileGpsActive){mark('gpsStatus','good','Phone GPS live · '+s.mobileGpsAgeSeconds+'s old');$('coordinates').textContent=Number(s.mobileGpsLat).toFixed(6)+', '+Number(s.mobileGpsLon).toFixed(6)+(s.mobileGpsAccuracyM>0?' · ±'+Math.round(s.mobileGpsAccuracyM)+' m':'')}}catch(e){}},5000);

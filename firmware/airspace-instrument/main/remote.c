@@ -26,6 +26,7 @@
 #include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
@@ -110,6 +111,10 @@ static const char *TAG = "airspace_remote";
 #define TRACKED_ASSET_MANIFEST_MAGIC 0x5446414dUL
 #define TRACKED_ASSET_MANIFEST_VERSION 1U
 #define TRACKED_ASSET_KIND_COUNT 4
+#define PHONE_LOCATION_REQUEST_SECONDS 300U
+#ifndef CONFIG_AIRSPACE_PHONE_LOCATION_WEB_URL
+#define CONFIG_AIRSPACE_PHONE_LOCATION_WEB_URL ""
+#endif
 
 static app_remote_status_t *status;
 
@@ -220,6 +225,9 @@ static volatile uint32_t launch_asset_valid_mask_cache;
 static volatile uint32_t space_asset_valid_mask_cache;
 static volatile uint32_t space_asset_load_failures;
 static SemaphoreHandle_t space_asset_mutex;
+static SemaphoreHandle_t phone_location_mutex;
+static int64_t phone_location_deadline_us;
+static app_remote_phone_location_status_t phone_location_status;
 
 static int launch_agency_index_for_text(const char *agency);
 static void copy_legacy_launch_to_option(
@@ -3697,6 +3705,327 @@ static esp_err_t setup_get_handler(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)setup_html_start, length);
 }
 
+static void phone_location_expire_locked(int64_t now_us)
+{
+    if (phone_location_status.state != APP_REMOTE_PHONE_LOCATION_PENDING ||
+        phone_location_deadline_us <= 0 ||
+        now_us < phone_location_deadline_us) {
+        return;
+    }
+    phone_location_status.state = APP_REMOTE_PHONE_LOCATION_EXPIRED;
+    phone_location_status.seconds_remaining = 0;
+    phone_location_status.code[0] = '\0';
+    phone_location_status.url[0] = '\0';
+    snprintf(phone_location_status.message,
+             sizeof(phone_location_status.message),
+             "Request expired. Start a new one.");
+    phone_location_status.revision++;
+}
+
+bool app_remote_phone_location_begin(void)
+{
+    app_network_status_t net;
+    app_network_get_status(&net);
+
+    if (phone_location_mutex != NULL) {
+        xSemaphoreTake(phone_location_mutex, portMAX_DELAY);
+    }
+    phone_location_status.revision++;
+    phone_location_status.latitude = 0.0;
+    phone_location_status.longitude = 0.0;
+    phone_location_status.accuracy_m = 0.0f;
+    phone_location_status.code[0] = '\0';
+    phone_location_status.url[0] = '\0';
+    phone_location_deadline_us = 0;
+
+    if (strncmp(CONFIG_AIRSPACE_PHONE_LOCATION_WEB_URL, "https://", 8) != 0) {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_ERROR;
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Phone location page is not configured.");
+        if (phone_location_mutex != NULL) {
+            xSemaphoreGive(phone_location_mutex);
+        }
+        return false;
+    }
+
+    if (!net.wifi_connected || net.ip[0] == '\0' ||
+        strcmp(net.ip, "0.0.0.0") == 0) {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_ERROR;
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Connect HOME or MOBILE Wi-Fi first.");
+        if (phone_location_mutex != NULL) {
+            xSemaphoreGive(phone_location_mutex);
+        }
+        return false;
+    }
+
+    const unsigned code = 100000U + (esp_random() % 900000U);
+    snprintf(phone_location_status.code,
+             sizeof(phone_location_status.code),
+             "%06u",
+             code);
+    const int written = snprintf(
+        phone_location_status.url,
+        sizeof(phone_location_status.url),
+        "%s?device=http%%3A%%2F%%2F%s&code=%s",
+        CONFIG_AIRSPACE_PHONE_LOCATION_WEB_URL,
+        net.ip,
+        phone_location_status.code);
+    if (written <= 0 ||
+        (size_t)written >= sizeof(phone_location_status.url)) {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_ERROR;
+        phone_location_status.code[0] = '\0';
+        phone_location_status.url[0] = '\0';
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Location page address is too long.");
+        if (phone_location_mutex != NULL) {
+            xSemaphoreGive(phone_location_mutex);
+        }
+        return false;
+    }
+
+    phone_location_status.state = APP_REMOTE_PHONE_LOCATION_PENDING;
+    phone_location_status.seconds_remaining =
+        PHONE_LOCATION_REQUEST_SECONDS;
+    snprintf(phone_location_status.message,
+             sizeof(phone_location_status.message),
+             "Scan the QR code with your phone.");
+    phone_location_deadline_us = esp_timer_get_time() +
+        (int64_t)PHONE_LOCATION_REQUEST_SECONDS * 1000000LL;
+    if (phone_location_mutex != NULL) {
+        xSemaphoreGive(phone_location_mutex);
+    }
+    ESP_LOGI(TAG,
+             "Phone location request started for %s (%u seconds)",
+             net.ip,
+             PHONE_LOCATION_REQUEST_SECONDS);
+    return true;
+}
+
+void app_remote_phone_location_get_status(
+    app_remote_phone_location_status_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    if (phone_location_mutex != NULL) {
+        xSemaphoreTake(phone_location_mutex, portMAX_DELAY);
+    }
+    const int64_t now_us = esp_timer_get_time();
+    phone_location_expire_locked(now_us);
+    if (phone_location_status.state == APP_REMOTE_PHONE_LOCATION_PENDING &&
+        phone_location_deadline_us > now_us) {
+        const int64_t remaining_us = phone_location_deadline_us - now_us;
+        phone_location_status.seconds_remaining =
+            (uint32_t)((remaining_us + 999999LL) / 1000000LL);
+    }
+    *out = phone_location_status;
+    if (phone_location_mutex != NULL) {
+        xSemaphoreGive(phone_location_mutex);
+    }
+}
+
+static bool parse_phone_location_number(const char *text,
+                                        double minimum,
+                                        double maximum,
+                                        double *value_out)
+{
+    if (text == NULL || text[0] == '\0') {
+        return false;
+    }
+    char *end = NULL;
+    const double value = strtod(text, &end);
+    if (end == text || end == NULL || *end != '\0' ||
+        !isfinite(value) || value < minimum || value > maximum) {
+        return false;
+    }
+    if (value_out != NULL) {
+        *value_out = value;
+    }
+    return true;
+}
+
+static esp_err_t send_phone_location_result(httpd_req_t *req,
+                                             const char *status,
+                                             const char *title,
+                                             const char *detail)
+{
+    char page[1024];
+    snprintf(
+        page,
+        sizeof(page),
+        "<!doctype html><html><head><meta charset=utf-8>"
+        "<meta name=viewport content=\"width=device-width,initial-scale=1\">"
+        "<meta name=theme-color content=#030706><title>%s</title>"
+        "<style>body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        "padding:24px;background:#030706;color:#f2f6f3;font-family:system-ui;"
+        "text-align:center}main{max-width:420px;padding:28px;border:1px solid "
+        "#28513a;border-radius:26px;background:#07110b}h1{color:#39ec73}"
+        "p{color:#aab7ae;line-height:1.5}</style></head><body><main>"
+        "<h1>%s</h1><p>%s</p><p>You can close this page and return to the "
+        "AirESP32ace.</p></main></body></html>",
+        title,
+        title,
+        detail);
+    httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, page);
+}
+
+static esp_err_t phone_location_get_handler(httpd_req_t *req)
+{
+    const size_t query_length = httpd_req_get_url_query_len(req);
+    if (query_length == 0 || query_length >= 192) {
+        return send_phone_location_result(
+            req,
+            "400 Bad Request",
+            "Invalid request",
+            "Scan a new location QR code on the device.");
+    }
+
+    char query[192];
+    char code[8] = {0};
+    char latitude_text[24] = {0};
+    char longitude_text[24] = {0};
+    char accuracy_text[20] = {0};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "code", code, sizeof(code)) != ESP_OK ||
+        httpd_query_key_value(
+            query, "lat", latitude_text, sizeof(latitude_text)) != ESP_OK ||
+        httpd_query_key_value(
+            query, "lon", longitude_text, sizeof(longitude_text)) != ESP_OK) {
+        return send_phone_location_result(
+            req,
+            "400 Bad Request",
+            "Invalid request",
+            "The location link is incomplete. Scan the device again.");
+    }
+    (void)httpd_query_key_value(
+        query, "accuracy", accuracy_text, sizeof(accuracy_text));
+
+    double latitude = 0.0;
+    double longitude = 0.0;
+    double accuracy = 0.0;
+    if (!parse_phone_location_number(
+            latitude_text, -90.0, 90.0, &latitude) ||
+        !parse_phone_location_number(
+            longitude_text, -180.0, 180.0, &longitude) ||
+        (accuracy_text[0] != '\0' &&
+         !parse_phone_location_number(
+             accuracy_text, 0.0, 100000.0, &accuracy))) {
+        return send_phone_location_result(
+            req,
+            "400 Bad Request",
+            "Invalid coordinates",
+            "The phone returned an unusable position. Please try again.");
+    }
+
+    bool accepted = false;
+    if (phone_location_mutex != NULL) {
+        xSemaphoreTake(phone_location_mutex, portMAX_DELAY);
+    }
+    phone_location_expire_locked(esp_timer_get_time());
+    if (phone_location_status.state == APP_REMOTE_PHONE_LOCATION_PENDING &&
+        strlen(code) == 6 &&
+        strcmp(code, phone_location_status.code) == 0) {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_SAVING;
+        phone_location_status.seconds_remaining = 0;
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Saving phone location...");
+        phone_location_status.revision++;
+        accepted = true;
+    }
+    if (phone_location_mutex != NULL) {
+        xSemaphoreGive(phone_location_mutex);
+    }
+    if (!accepted) {
+        return send_phone_location_result(
+            req,
+            "403 Forbidden",
+            "Request expired",
+            "Start a new phone-location request on the device.");
+    }
+
+    app_config_t cfg;
+    if (config_mutex != NULL) {
+        xSemaphoreTake(config_mutex, portMAX_DELAY);
+    }
+    app_config_get(&cfg);
+    snprintf(cfg.location_key, sizeof(cfg.location_key), "MANUAL");
+    snprintf(cfg.location_label,
+             sizeof(cfg.location_label),
+             "Phone position");
+    snprintf(cfg.location_lat,
+             sizeof(cfg.location_lat),
+             "%.6f",
+             latitude);
+    snprintf(cfg.location_lon,
+             sizeof(cfg.location_lon),
+             "%.6f",
+             longitude);
+    cfg.metar_station[0] = '\0';
+    const esp_err_t save_err = app_config_save(&cfg);
+    if (config_mutex != NULL) {
+        xSemaphoreGive(config_mutex);
+    }
+
+    if (phone_location_mutex != NULL) {
+        xSemaphoreTake(phone_location_mutex, portMAX_DELAY);
+    }
+    if (save_err == ESP_OK) {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_RECEIVED;
+        phone_location_status.latitude = latitude;
+        phone_location_status.longitude = longitude;
+        phone_location_status.accuracy_m = (float)accuracy;
+        phone_location_status.code[0] = '\0';
+        phone_location_status.url[0] = '\0';
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Phone location saved.");
+    } else {
+        phone_location_status.state = APP_REMOTE_PHONE_LOCATION_ERROR;
+        snprintf(phone_location_status.message,
+                 sizeof(phone_location_status.message),
+                 "Location could not be saved.");
+    }
+    phone_location_status.revision++;
+    if (phone_location_mutex != NULL) {
+        xSemaphoreGive(phone_location_mutex);
+    }
+
+    if (save_err != ESP_OK) {
+        ESP_LOGE(TAG,
+                 "Could not save phone location: %s",
+                 esp_err_to_name(save_err));
+        return send_phone_location_result(
+            req,
+            "500 Internal Server Error",
+            "Location not saved",
+            "The device could not save this position. Please try again.");
+    }
+
+    app_mobile_location_clear();
+    app_data_set_weather_location_key("MANUAL");
+    app_remote_refresh_config_file();
+    ESP_LOGI(TAG,
+             "Phone location saved: %.6f, %.6f (accuracy %.0fm)",
+             latitude,
+             longitude,
+             accuracy);
+    const esp_err_t response_err = send_phone_location_result(
+        req,
+        "200 OK",
+        "Location received",
+        "The device saved the position and is refreshing its data.");
+    finish_config_application(false, true);
+    return response_err;
+}
+
 static esp_err_t aircraft_get_handler(httpd_req_t *req)
 {
     app_data_status_t data;
@@ -4819,6 +5148,11 @@ static void register_handlers(httpd_handle_t handle)
         .method = HTTP_GET,
         .handler = setup_get_handler,
     };
+    const httpd_uri_t phone_location_uri = {
+        .uri = "/gps-location",
+        .method = HTTP_GET,
+        .handler = phone_location_get_handler,
+    };
     const httpd_uri_t status_uri = {
         .uri = "/api/status",
         .method = HTTP_GET,
@@ -4880,6 +5214,7 @@ static void register_handlers(httpd_handle_t handle)
         .handler = data_refresh_post_handler,
     };
     httpd_register_uri_handler(handle, &setup_uri);
+    httpd_register_uri_handler(handle, &phone_location_uri);
     httpd_register_uri_handler(handle, &status_uri);
     httpd_register_uri_handler(handle, &aircraft_uri);
     httpd_register_uri_handler(handle, &weather_uri);
@@ -4944,7 +5279,7 @@ static bool start_http_server(void)
     config.task_caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     config.max_open_sockets = 2;
     config.backlog_conn = 1;
-    config.max_uri_handlers = 13;
+    config.max_uri_handlers = 14;
     config.recv_wait_timeout = 15;
     config.send_wait_timeout = 15;
     config.lru_purge_enable = true;
@@ -4998,6 +5333,9 @@ void app_remote_start(void)
     }
     if (config_mutex == NULL) {
         config_mutex = xSemaphoreCreateMutex();
+    }
+    if (phone_location_mutex == NULL) {
+        phone_location_mutex = xSemaphoreCreateMutex();
     }
     /* Config/state JSON assembly has a deeper call chain than streaming map
      * chunks. Keep this stack in PSRAM, but size it for a complete GET/SET so

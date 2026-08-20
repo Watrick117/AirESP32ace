@@ -8,6 +8,8 @@ firmware/**/sdkconfig.old
 *.env
 .env*
 !*.env.example
+firmware/**/config/device-settings.local.json
+firmware/**/config/credentials.local.json
 
 # ESP-IDF outputs and fetched components
 firmware/**/build/

@@ -674,6 +674,7 @@ static radar_range_button_t radar_wedge_button;
 static radar_range_button_t radar_weather_unit_buttons[APP_WEATHER_UNITS_COUNT];
 static radar_range_button_t radar_brightness_up_button;
 static radar_range_button_t radar_brightness_down_button;
+static radar_range_button_t radar_phone_location_button;
 static radar_range_button_t radar_connection_setup_button;
 static radar_range_button_t radar_wifi_retry_button;
 static radar_range_button_t radar_setup_back_button;
@@ -723,6 +724,9 @@ static int radar_menu_page;
 static bool radar_wedge_visible = true;
 static float radar_range_miles = RADAR_RANGE_DEFAULT_MI;
 static bool radar_range_menu_open;
+static bool radar_phone_location_visible;
+static uint32_t radar_phone_location_revision_seen = UINT32_MAX;
+static uint32_t radar_phone_location_seconds_seen = UINT32_MAX;
 static bool radar_connection_setup_visible;
 static bool radar_manual_location_visible;
 static int radar_manual_location_field;
@@ -5583,6 +5587,145 @@ static void draw_radar_manual_location_page(void)
         true);
 }
 
+static void draw_radar_phone_location_page(void)
+{
+    app_remote_phone_location_status_t status;
+    app_remote_phone_location_get_status(&status);
+    radar_phone_location_revision_seen = status.revision;
+    radar_phone_location_seconds_seen = status.seconds_remaining;
+
+    draw_radar_action_button(
+        &radar_setup_back_button,
+        LV_SYMBOL_LEFT,
+        43,
+        43,
+        48,
+        48,
+        false);
+    label(radar_menu_overlay,
+          "PHONE LOCATION",
+          &lv_font_montserrat_16,
+          lv_color_hex(0xf2f5f3),
+          LV_ALIGN_TOP_MID,
+          0,
+          48);
+
+    if (status.state == APP_REMOTE_PHONE_LOCATION_PENDING &&
+        status.url[0] != '\0') {
+#if LV_USE_QRCODE
+        lv_obj_t *qr = lv_qrcode_create(radar_menu_overlay);
+        lv_qrcode_set_size(qr, 250);
+        lv_qrcode_set_dark_color(qr, lv_color_hex(0xffffff));
+        lv_qrcode_set_light_color(qr, lv_color_hex(0x000000));
+        lv_qrcode_set_quiet_zone(qr, true);
+        lv_qrcode_set_data(qr, status.url);
+        lv_obj_set_pos(qr, (SCREEN_SIZE - 250) / 2, 82);
+        lv_obj_remove_flag(qr, LV_OBJ_FLAG_CLICKABLE | LV_OBJ_FLAG_SCROLLABLE);
+#endif
+        char code_text[32];
+        snprintf(code_text, sizeof(code_text), "CODE  %s", status.code);
+        lv_obj_t *code = label_box(radar_menu_overlay,
+                                   code_text,
+                                   &lv_font_montserrat_20,
+                                   lv_color_hex(radar_palette_active->text),
+                                   LV_ALIGN_TOP_LEFT,
+                                   0,
+                                   0,
+                                   280);
+        lv_obj_set_pos(code, (SCREEN_SIZE - 280) / 2, 340);
+        lv_obj_set_style_text_align(code, LV_TEXT_ALIGN_CENTER, 0);
+        lv_obj_set_style_text_letter_space(code, 3, 0);
+
+        char expiry_text[48];
+        snprintf(expiry_text,
+                 sizeof(expiry_text),
+                 "VALID FOR %lu:%02lu",
+                 (unsigned long)(status.seconds_remaining / 60U),
+                 (unsigned long)(status.seconds_remaining % 60U));
+        lv_obj_t *expiry = label_box(radar_menu_overlay,
+                                     expiry_text,
+                                     &lv_font_montserrat_12,
+                                     lv_color_hex(0xaeb8b1),
+                                     LV_ALIGN_TOP_LEFT,
+                                     0,
+                                     0,
+                                     260);
+        lv_obj_set_pos(expiry, (SCREEN_SIZE - 260) / 2, 371);
+        lv_obj_set_style_text_align(expiry, LV_TEXT_ALIGN_CENTER, 0);
+
+        lv_obj_t *instruction = label_box(
+            radar_menu_overlay,
+            "SCAN WITH YOUR PHONE, THEN TAP SHARE MY LOCATION",
+            &lv_font_montserrat_12,
+            lv_color_hex(radar_palette_active->main),
+            LV_ALIGN_TOP_LEFT,
+            0,
+            0,
+            390);
+        lv_obj_set_pos(instruction, (SCREEN_SIZE - 390) / 2, 397);
+        lv_obj_set_style_text_align(instruction, LV_TEXT_ALIGN_CENTER, 0);
+        return;
+    }
+
+    const bool received =
+        status.state == APP_REMOTE_PHONE_LOCATION_RECEIVED;
+    const bool saving =
+        status.state == APP_REMOTE_PHONE_LOCATION_SAVING;
+    label(radar_menu_overlay,
+          received ? LV_SYMBOL_OK : LV_SYMBOL_GPS,
+          &lv_font_montserrat_48,
+          received
+              ? lv_color_hex(radar_palette_active->text)
+              : lv_color_hex(0xffcf76),
+          LV_ALIGN_TOP_MID,
+          0,
+          118);
+
+    const char *headline = received
+        ? "LOCATION SAVED"
+        : (saving ? "SAVING LOCATION" : "LOCATION REQUEST UNAVAILABLE");
+    lv_obj_t *headline_label = label_box(
+        radar_menu_overlay,
+        headline,
+        &lv_font_montserrat_20,
+        received
+            ? lv_color_hex(radar_palette_active->text)
+            : lv_color_hex(0xffcf76),
+        LV_ALIGN_TOP_LEFT,
+        0,
+        0,
+        380);
+    lv_obj_set_pos(headline_label, (SCREEN_SIZE - 380) / 2, 194);
+    lv_obj_set_style_text_align(headline_label, LV_TEXT_ALIGN_CENTER, 0);
+
+    char detail[128];
+    if (received) {
+        snprintf(detail,
+                 sizeof(detail),
+                 "%.6f, %.6f\nACCURACY  %.0f m\n\nAircraft and weather are refreshing.",
+                 status.latitude,
+                 status.longitude,
+                 (double)status.accuracy_m);
+    } else {
+        snprintf(detail,
+                 sizeof(detail),
+                 "%s\n\nGo back and tap PHONE GPS to try again.",
+                 status.message[0] != '\0'
+                     ? status.message
+                     : "Connect Wi-Fi and start a new request.");
+    }
+    lv_obj_t *detail_label = label_box(radar_menu_overlay,
+                                       detail,
+                                       &lv_font_montserrat_14,
+                                       lv_color_hex(0xc6d0c9),
+                                       LV_ALIGN_TOP_LEFT,
+                                       0,
+                                       0,
+                                       380);
+    lv_obj_set_pos(detail_label, (SCREEN_SIZE - 380) / 2, 244);
+    lv_obj_set_style_text_align(detail_label, LV_TEXT_ALIGN_CENTER, 0);
+}
+
 static void draw_radar_connection_setup_page(void)
 {
     app_network_status_t net;
@@ -6177,6 +6320,7 @@ static void draw_radar_range_menu(void)
         sizeof(radar_weather_unit_buttons));
     radar_brightness_up_button.valid = false;
     radar_brightness_down_button.valid = false;
+    radar_phone_location_button.valid = false;
     radar_connection_setup_button.valid = false;
     radar_wifi_retry_button.valid = false;
     radar_setup_back_button.valid = false;
@@ -6232,6 +6376,8 @@ static void draw_radar_range_menu(void)
         draw_radar_range_menu_button(10.0f, 139, 338, 82, 47);
         draw_radar_range_menu_button(20.0f, CX, 338, 82, 47);
         draw_radar_range_menu_button(50.0f, 327, 338, 82, 47);
+    } else if (radar_menu_page == 1 && radar_phone_location_visible) {
+        draw_radar_phone_location_page();
     } else if (radar_menu_page == 1 && radar_connection_setup_visible) {
         draw_radar_connection_setup_page();
     } else if (radar_menu_page == 1) {
@@ -6306,19 +6452,27 @@ static void draw_radar_range_menu(void)
 
         draw_radar_wifi_profile_switch(CX, 155, 184, 62);
         draw_radar_action_button(
-            &radar_connection_setup_button,
-            "SETUP QR",
-            158,
+            &radar_phone_location_button,
+            "PHONE GPS",
+            84,
             213,
-            132,
+            116,
             42,
             true);
         draw_radar_action_button(
-            &radar_wifi_retry_button,
-            "RETRY WI-FI",
-            308,
+            &radar_connection_setup_button,
+            "SETUP",
+            CX,
             213,
-            132,
+            116,
+            42,
+            false);
+        draw_radar_action_button(
+            &radar_wifi_retry_button,
+            "WI-FI RETRY",
+            382,
+            213,
+            116,
             42,
             false);
         draw_radar_labels_toggle(105, 279, 112, 70);
@@ -6335,7 +6489,8 @@ static void draw_radar_range_menu(void)
         draw_radar_api_page();
     }
 
-    if (!radar_connection_setup_visible &&
+    if (!radar_phone_location_visible &&
+        !radar_connection_setup_visible &&
         !radar_manual_location_visible) {
         draw_radar_page_indicator();
     }
@@ -6343,7 +6498,8 @@ static void draw_radar_range_menu(void)
         !radar_manual_location_visible) {
         draw_radar_battery_indicator();
     }
-    if (!radar_manual_location_visible) {
+    if (!radar_phone_location_visible &&
+        !radar_manual_location_visible) {
         draw_radar_close_button();
     }
 }
@@ -22607,6 +22763,7 @@ static void handle_input(void)
                     &radar_settings_button)) {
                 radar_range_menu_open = true;
                 radar_menu_page = 1;
+                radar_phone_location_visible = false;
                 radar_connection_setup_visible = false;
                 begin_screen_transition();
                 touch_was_pressed = pointer_pressed;
@@ -22618,6 +22775,7 @@ static void handle_input(void)
                 abs_dy > abs_dx) {
                 radar_range_menu_open = true;
                 radar_menu_page = 0;
+                radar_phone_location_visible = false;
                 radar_connection_setup_visible = false;
                 begin_screen_transition();
                 touch_was_pressed = pointer_pressed;
@@ -22699,6 +22857,22 @@ static void handle_input(void)
                     touch_was_pressed = pointer_pressed;
                     return;
                 }
+                if (radar_phone_location_visible) {
+                    if (abs_dx >= 28 || abs_dy >= 28) {
+                        touch_was_pressed = pointer_pressed;
+                        return;
+                    }
+                    if (is_point_in_range_button(
+                            touch_last_point,
+                            &radar_setup_back_button)) {
+                        radar_phone_location_visible = false;
+                        begin_screen_transition();
+                        touch_was_pressed = pointer_pressed;
+                        return;
+                    }
+                    touch_was_pressed = pointer_pressed;
+                    return;
+                }
                 if (radar_connection_setup_visible) {
                     if (abs_dx >= 28 || abs_dy >= 28) {
                         touch_was_pressed = pointer_pressed;
@@ -22733,6 +22907,7 @@ static void handle_input(void)
                             : next_page);
                     if (bounded_page != radar_menu_page) {
                         radar_menu_page = bounded_page;
+                        radar_phone_location_visible = false;
                         radar_connection_setup_visible = false;
                         if (radar_menu_page == 3) {
                             app_data_request_api_validation();
@@ -22749,6 +22924,7 @@ static void handle_input(void)
                 }
 
                 if (is_point_in_range_button(touch_last_point, &radar_menu_button)) {
+                    radar_phone_location_visible = false;
                     radar_connection_setup_visible = false;
                     radar_range_menu_open = false;
                     begin_screen_transition();
@@ -22759,6 +22935,7 @@ static void handle_input(void)
                 const int page_index = find_radar_page_button_at(touch_last_point);
                 if (page_index >= 0) {
                     radar_menu_page = page_index;
+                    radar_phone_location_visible = false;
                     radar_connection_setup_visible = false;
                     if (radar_menu_page == 3) {
                         app_data_request_api_validation();
@@ -22771,7 +22948,23 @@ static void handle_input(void)
                 if (radar_menu_page == 1 &&
                     is_point_in_range_button(
                         touch_last_point,
+                        &radar_phone_location_button)) {
+                    radar_connection_setup_visible = false;
+                    (void)app_remote_phone_location_begin();
+                    app_remote_phone_location_status_t phone_status;
+                    app_remote_phone_location_get_status(&phone_status);
+                    radar_phone_location_revision_seen = phone_status.revision;
+                    radar_phone_location_visible = true;
+                    begin_screen_transition();
+                    touch_was_pressed = pointer_pressed;
+                    return;
+                }
+
+                if (radar_menu_page == 1 &&
+                    is_point_in_range_button(
+                        touch_last_point,
                         &radar_connection_setup_button)) {
+                    radar_phone_location_visible = false;
                     radar_connection_setup_visible = true;
                     begin_screen_transition();
                     touch_was_pressed = pointer_pressed;
@@ -23596,6 +23789,23 @@ static void handle_data_refresh(void)
     }
     data_poll_ticks = 0;
 
+    if (current_screen == SCREEN_RADAR &&
+        radar_range_menu_open &&
+        radar_phone_location_visible) {
+        app_remote_phone_location_status_t phone_status;
+        app_remote_phone_location_get_status(&phone_status);
+        if (phone_status.revision !=
+                radar_phone_location_revision_seen ||
+            phone_status.seconds_remaining !=
+                radar_phone_location_seconds_seen) {
+            radar_phone_location_revision_seen =
+                phone_status.revision;
+            radar_phone_location_seconds_seen =
+                phone_status.seconds_remaining;
+            refresh_radar_menu_overlay();
+        }
+    }
+
     const app_data_status_t *data = ui_data_status();
     if (data != NULL &&
         data->api_health_revision != api_health_revision_seen) {
@@ -24218,6 +24428,7 @@ void airspace_renderer_set_page(int page)
 {
     aircraft_detail_active = false;
     radar_range_menu_open = false;
+    radar_phone_location_visible = false;
     radar_connection_setup_visible = false;
     radar_manual_location_visible = false;
     power_menu_visible = false;

@@ -26,6 +26,28 @@
 #define APP_REMOTE_SPACE_WORLD_HEIGHT 466
 #define APP_REMOTE_SPACE_WORLD_BYTES \
     (APP_REMOTE_SPACE_WORLD_WIDTH * APP_REMOTE_SPACE_WORLD_HEIGHT * 2)
+#define APP_REMOTE_PHONE_LOCATION_URL_MAX 224
+
+typedef enum {
+    APP_REMOTE_PHONE_LOCATION_IDLE = 0,
+    APP_REMOTE_PHONE_LOCATION_PENDING,
+    APP_REMOTE_PHONE_LOCATION_SAVING,
+    APP_REMOTE_PHONE_LOCATION_RECEIVED,
+    APP_REMOTE_PHONE_LOCATION_EXPIRED,
+    APP_REMOTE_PHONE_LOCATION_ERROR,
+} app_remote_phone_location_state_t;
+
+typedef struct {
+    app_remote_phone_location_state_t state;
+    uint32_t revision;
+    uint32_t seconds_remaining;
+    char code[7];
+    char url[APP_REMOTE_PHONE_LOCATION_URL_MAX];
+    char message[48];
+    double latitude;
+    double longitude;
+    float accuracy_m;
+} app_remote_phone_location_status_t;
 
 typedef enum {
     APP_REMOTE_STYLE_XDR_RADAR = 0,
@@ -158,6 +180,9 @@ typedef struct {
 
 void app_remote_start(void);
 void app_remote_get_status(app_remote_status_t *out);
+bool app_remote_phone_location_begin(void);
+void app_remote_phone_location_get_status(
+    app_remote_phone_location_status_t *out);
 bool app_remote_get_launch_status(
     app_remote_launch_agency_t agency,
     app_remote_status_t *out);
